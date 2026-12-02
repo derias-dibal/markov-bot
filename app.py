@@ -1,10 +1,9 @@
 import json
-import math
-import random
-import re
-from collections import Counter, defaultdict
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import parse_qs
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+from engine import InterpolatedMarkovEngine
+from store import TransitionStore
 
 DATASETS = {
     "math_cs": """
@@ -39,224 +38,329 @@ Distributed training partitions massive tensor graphs across parallel compute no
 """
 }
 
-class StochasticLanguageEngine:
-    def __init__(self, order=2, temperature=1.0, top_k=5):
-        self.order = order
-        self.temperature = temperature
-        self.top_k = top_k
-        self.transitions = defaultdict(Counter)
-        self.starts = []
+DEFAULT_EVAL = "Probability is the foundation of rigorous thought and Shannon entropy."
 
-    def train(self, text):
-        self.transitions.clear()
-        self.starts.clear()
-        sentences = [s.strip() for s in re.split(r'[.!?]+', text) if len(s.strip().split()) > self.order]
-        for sentence in sentences:
-            words = sentence.split()
-            self.starts.append(tuple(words[:self.order]))
-            for i in range(len(words) - self.order):
-                state = tuple(words[i:i + self.order])
-                next_word = words[i + self.order]
-                self.transitions[state][next_word] += 1
-            end_state = tuple(words[-self.order:])
-            self.transitions[end_state]["<END>"] += 1
+store = TransitionStore("markov_models.db")
+engine = InterpolatedMarkovEngine(max_order=3, temperature=0.9, top_k=8, bpe_merges=120)
 
-    def _sample_next(self, counter):
-        items = counter.most_common(self.top_k)
-        words, counts = zip(*items)
-        # Apply temperature scaling to log-counts: P(w_i) proportional to count_i^(1/T)
-        temp = max(0.1, min(self.temperature, 2.5))
-        weights = [math.pow(c, 1.0 / temp) for c in counts]
-        total = sum(weights)
-        probs = [w / total for w in weights]
-        entropy = -sum(p * math.log2(p) for p in probs if p > 0)
-        chosen = random.choices(words, weights=probs, k=1)[0]
-        return chosen, entropy
-
-    def generate(self, seed="", max_words=40):
-        if not self.starts:
-            return "Corpus too short for selected order. Add more text!", 0.0
-
-        seed_words = seed.strip().split()
-        current = None
-        if len(seed_words) >= self.order:
-            candidate = tuple(seed_words[-self.order:])
-            if candidate in self.transitions:
-                current = candidate
-        elif len(seed_words) > 0:
-            matches = [s for s in self.starts if s[0].lower() == seed_words[0].lower()]
-            if matches:
-                current = random.choice(matches)
-
-        if current is None:
-            current = random.choice(self.starts)
-
-        output = list(current)
-        entropies = []
-
-        for _ in range(max_words - self.order):
-            counter = self.transitions.get(current)
-            if not counter:
-                break
-            next_word, step_entropy = self._sample_next(counter)
-            entropies.append(step_entropy)
-            if next_word == "<END>":
-                break
-            output.append(next_word)
-            current = tuple(output[-self.order:])
-
-        avg_entropy = round(sum(entropies) / len(entropies), 3) if entropies else 0.0
-        text = " ".join(output)
-        if not text.endswith("."):
-            text += "."
-        return text, avg_entropy
-
-    def stats(self):
-        branching = sum(1 for v in self.transitions.values() if len(v) > 1)
-        return {
-            "order": self.order,
-            "unique_states": len(self.transitions),
-            "branching_states": branching,
-            "total_transitions": sum(sum(v.values()) for v in self.transitions.values())
-        }
-
-engine = StochasticLanguageEngine()
-engine.train(DATASETS["math_cs"])
+# Bootstrap default persisted checkpoint if not already in SQLite
+existing = store.load_model("math_cs_default")
+if existing:
+    engine.load_from_snapshot(existing)
+else:
+    engine.train(DATASETS["math_cs"], bpe_merges=120)
+    store.save_model("math_cs_default", engine)
 
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>MarkovBot — Stochastic Language Engine</title>
+  <title>MarkovBot v3.0 — BPE, SQLite & Live Telemetry</title>
   <style>
-    body { font-family: system-ui, sans-serif; max-width: 780px; margin: 36px auto; padding: 0 20px; background: #0f172a; color: #f8fafc; }
+    body { font-family: system-ui, sans-serif; max-width: 960px; margin: 28px auto; padding: 0 20px; background: #0f172a; color: #f8fafc; }
     h1 { color: #38bdf8; margin-bottom: 4px; }
     p.sub { color: #94a3b8; margin-top: 0; }
-    textarea { width: 100%; height: 150px; background: #1e293b; color: #f8fafc; border: 1px solid #334155; border-radius: 8px; padding: 12px; font-size: 14px; box-sizing: border-box; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin: 14px 0; }
-    .control { background: #1e293b; padding: 10px 12px; border-radius: 8px; border: 1px solid #334155; font-size: 13px; }
-    .control label { display: block; color: #94a3b8; margin-bottom: 6px; font-weight: 600; }
-    select, input[type="text"], input[type="range"] { width: 100%; background: #0f172a; color: #f8fafc; border: 1px solid #334155; padding: 6px; border-radius: 5px; box-sizing: border-box; }
-    button { background: #38bdf8; color: #0f172a; border: none; padding: 12px 20px; border-radius: 8px; font-weight: 700; cursor: pointer; font-size: 15px; width: 100%; }
-    button:hover { background: #7dd3fc; }
-    .output { background: #1e293b; border-left: 4px solid #38bdf8; padding: 18px; border-radius: 8px; margin-top: 20px; font-size: 17px; line-height: 1.6; }
-    .meta { font-size: 12px; color: #94a3b8; margin-top: 10px; font-family: monospace; }
+    .layout { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 18px; margin-top: 16px; }
+    @media (max-width: 820px) { .layout { grid-template-columns: 1fr; } }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 16px; }
+    label.sec { display: block; color: #cbd5e1; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; margin: 10px 0 6px; }
+    textarea { width: 100%; height: 115px; background: #0f172a; color: #f8fafc; border: 1px solid #334155; border-radius: 6px; padding: 10px; font-size: 13px; box-sizing: border-box; }
+    textarea.eval { height: 54px; }
+    .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin: 10px 0; }
+    .control label { display: block; color: #94a3b8; font-size: 12px; margin-bottom: 4px; font-weight: 600; }
+    select, input[type="text"], input[type="range"], input[type="number"] { width: 100%; background: #0f172a; color: #f8fafc; border: 1px solid #334155; padding: 6px 8px; border-radius: 5px; box-sizing: border-box; font-size: 13px; }
+    .btn-row { display: flex; gap: 10px; margin-top: 12px; }
+    button { background: #38bdf8; color: #0f172a; border: none; padding: 10px 14px; border-radius: 6px; font-weight: 700; cursor: pointer; font-size: 14px; flex: 1; }
+    button.secondary { background: #334155; color: #f8fafc; }
+    button:hover { opacity: 0.92; }
+    .stream-box { background: #0f172a; border-left: 4px solid #38bdf8; padding: 14px; border-radius: 6px; min-height: 76px; font-size: 16px; line-height: 1.6; margin-top: 12px; }
+    .cursor { display: inline-block; width: 8px; height: 16px; background: #38bdf8; animation: blink 0.8s infinite; vertical-align: middle; margin-left: 2px; }
+    @keyframes blink { 50% { opacity: 0; } }
+    .meta { font-size: 12px; color: #94a3b8; margin-top: 10px; font-family: monospace; line-height: 1.5; }
+    svg { width: 100%; height: 320px; background: #0f172a; border-radius: 8px; border: 1px solid #334155; }
+    .bar-bg { background: #0f172a; height: 8px; border-radius: 4px; overflow: hidden; margin-top: 6px; }
+    .bar-fill { background: linear-gradient(90deg, #38bdf8, #a855f7); height: 100%; width: 0%; transition: width 0.15s ease; }
   </style>
 </head>
 <body>
-  <h1>MarkovBot v2</h1>
-  <p class="sub">Temperature-Scaled N-Gram & Entropy Language Engine</p>
+  <h1>MarkovBot v3.0</h1>
+  <p class="sub">BPE Subword Tokenization · Persistent SQLite Store · Streaming SSE & Live Transition Graph</p>
 
-  <div class="grid">
-    <div class="control">
-      <label>Preset Dataset</label>
-      <select id="preset" onchange="loadPreset()">
-        <option value="math_cs">Math & Computer Science</option>
-        <option value="quant_finance">Quantitative Finance</option>
-        <option value="ai_systems">AI & Neural Systems</option>
-        <option value="all">Combined Corpus (All)</option>
-      </select>
+  <div class="layout">
+    <div class="card">
+      <div class="grid">
+        <div class="control">
+          <label>Preset Corpus</label>
+          <select id="preset" onchange="loadPreset()">
+            <option value="math_cs">Math & Computer Science</option>
+            <option value="quant_finance">Quantitative Finance</option>
+            <option value="ai_systems">AI & Neural Systems</option>
+            <option value="all">Combined Corpus (All)</option>
+          </select>
+        </div>
+        <div class="control">
+          <label>SQLite Checkpoint Name</label>
+          <input type="text" id="modelName" value="math_cs_default">
+        </div>
+        <div class="control">
+          <label>Max Order (k)</label>
+          <select id="order">
+            <option value="2">2 (Bigram Backoff)</option>
+            <option value="3" selected>3 (Trigram Backoff)</option>
+            <option value="4">4 (4-Gram Backoff)</option>
+          </select>
+        </div>
+        <div class="control">
+          <label>BPE Subword Merges</label>
+          <input type="number" id="merges" value="120" min="20" max="500">
+        </div>
+        <div class="control">
+          <label>Temperature (&tau;): <span id="tempVal">0.9</span></label>
+          <input type="range" id="temp" min="0.2" max="2.0" step="0.1" value="0.9" oninput="document.getElementById('tempVal').innerText=this.value">
+        </div>
+        <div class="control">
+          <label>Top-K Candidates</label>
+          <select id="topk">
+            <option value="4">Top-4</option>
+            <option value="8" selected>Top-8</option>
+            <option value="12">Top-12</option>
+          </select>
+        </div>
+      </div>
+
+      <label class="sec">Training Corpus</label>
+      <textarea id="corpus">""" + DATASETS["math_cs"].strip() + """</textarea>
+
+      <label class="sec">Held-Out Validation Text (Perplexity)</label>
+      <textarea id="evalCorpus" class="eval">""" + DEFAULT_EVAL + """</textarea>
+
+      <div class="btn-row">
+        <button class="secondary" onclick="trainAndSave()">1. Train & Save to SQLite</button>
+        <button class="secondary" onclick="loadCheckpoint()">Load SQLite Model</button>
+      </div>
+
+      <label class="sec">Seed Prompt</label>
+      <input type="text" id="seed" placeholder="e.g., Probability, Quantum logic, Risk...">
+
+      <div class="btn-row">
+        <button onclick="startStream()">2. Stream Generation (SSE)</button>
+      </div>
+
+      <div class="stream-box" id="streamOut">Ready. Train or load a SQLite checkpoint, then click Stream Generation.</div>
+      <div class="meta" id="statsMeta"></div>
     </div>
-    <div class="control">
-      <label>Markov Order (k)</label>
-      <select id="order">
-        <option value="1">1 (High Chaos)</option>
-        <option value="2" selected>2 (Balanced)</option>
-        <option value="3">3 (Structured)</option>
-      </select>
-    </div>
-    <div class="control">
-      <label>Temperature (&tau;): <span id="tempVal">1.0</span></label>
-      <input type="range" id="temp" min="0.2" max="2.0" step="0.1" value="1.0" oninput="document.getElementById('tempVal').innerText=this.value">
-    </div>
-    <div class="control">
-      <label>Top-K Filter</label>
-      <select id="topk">
-        <option value="2">Top-2</option>
-        <option value="5" selected>Top-5</option>
-        <option value="10">Top-10</option>
-      </select>
+
+    <div class="card">
+      <label class="sec" style="margin-top:0;">Live Transition Probability Graph</label>
+      <svg id="graphSvg" viewBox="0 0 420 320">
+        <text x="210" y="160" fill="#64748b" font-size="13" text-anchor="middle">Start SSE stream to visualize P(next | context)</text>
+      </svg>
+      <div class="meta" id="stepEntropy">Step Shannon Entropy H: 0.000 bits</div>
+      <div class="bar-bg"><div class="bar-fill" id="entropyBar"></div></div>
+      <div class="meta" id="sqliteList" style="margin-top:14px;"></div>
     </div>
   </div>
-
-  <textarea id="corpus">""" + DATASETS["math_cs"].strip() + """</textarea>
-
-  <div class="grid">
-    <div class="control" style="grid-column: span 2;">
-      <label>Seed Prompt (Optional starting word/phrase)</label>
-      <input type="text" id="seed" placeholder="e.g., Probability, Linear, Risk, Neural...">
-    </div>
-    <div class="control" style="display:flex; align-items:flex-end;">
-      <button onclick="generate()">Train & Generate</button>
-    </div>
-  </div>
-
-  <div class="output" id="result">Select a dataset or tweak Temperature (&tau;) and Order (k), then click Train & Generate.</div>
-  <div class="meta" id="stats"></div>
 
   <script>
     const PRESETS = """ + json.dumps(DATASETS) + """;
+    let activeSource = null;
+
     function loadPreset() {
       const val = document.getElementById('preset').value;
-      if (val === 'all') {
-        document.getElementById('corpus').value = Object.values(PRESETS).join('\\n').trim();
-      } else {
-        document.getElementById('corpus').value = PRESETS[val].trim();
-      }
+      document.getElementById('corpus').value = (val === 'all')
+        ? Object.values(PRESETS).join('\\n').trim()
+        : PRESETS[val].trim();
+      document.getElementById('modelName').value = val + "_bpe";
     }
-    async function generate() {
+
+    async function trainAndSave() {
       const payload = new URLSearchParams({
+        name: document.getElementById('modelName').value,
         corpus: document.getElementById('corpus').value,
+        eval_corpus: document.getElementById('evalCorpus').value,
         order: document.getElementById('order').value,
-        temp: document.getElementById('temp').value,
-        topk: document.getElementById('topk').value,
-        seed: document.getElementById('seed').value
+        merges: document.getElementById('merges').value
       });
-      const res = await fetch('/api/generate', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-        body: payload
-      });
+      const res = await fetch('/api/train', { method: 'POST', body: payload });
       const data = await res.json();
-      document.getElementById('result').innerText = data.text;
-      document.getElementById('stats').innerText =
-        `States |S| = ${data.stats.unique_states} | Branching Nodes = ${data.stats.branching_states} | Avg Shannon Entropy H = ${data.entropy} bits`;
+      document.getElementById('statsMeta').innerText =
+        `Saved [${data.name}] to SQLite | BPE Vocab = ${data.stats.bpe_vocab} | States |S| = ${data.stats.unique_states} | Perplexity PP = ${data.eval.perplexity}`;
+      renderSavedModels(data.saved_models);
+    }
+
+    async function loadCheckpoint() {
+      const name = document.getElementById('modelName').value;
+      const res = await fetch('/api/load?name=' + encodeURIComponent(name));
+      const data = await res.json();
+      if (data.error) {
+        document.getElementById('statsMeta').innerText = data.error;
+        return;
+      }
+      document.getElementById('statsMeta').innerText =
+        `Loaded [${data.name}] from SQLite | BPE Vocab = ${data.stats.bpe_vocab} | States |S| = ${data.stats.unique_states}`;
+      renderSavedModels(data.saved_models);
+    }
+
+    function renderSavedModels(models) {
+      if (!models) return;
+      const names = models.map(m => `${m.name} (k=${m.max_order})`).join(', ');
+      document.getElementById('sqliteList').innerText = `Persisted SQLite Checkpoints: ${names}`;
+    }
+
+    function renderGraph(contextTokens, candidates) {
+      const svg = document.getElementById('graphSvg');
+      if (!candidates || candidates.length === 0) return;
+
+      const ctxLabel = contextTokens.join(' ');
+      let html = '';
+
+      // Source context node on left
+      html += `<rect x="14" y="132" width="128" height="56" rx="8" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>`;
+      html += `<text x="78" y="156" fill="#94a3b8" font-size="10" text-anchor="middle">CONTEXT STATE</text>`;
+      html += `<text x="78" y="174" fill="#f8fafc" font-size="12" font-weight="bold" text-anchor="middle">${escapeHtml(ctxLabel.slice(-16))}</text>`;
+
+      const spacing = 280 / candidates.length;
+      candidates.forEach((cand, idx) => {
+        const y = 26 + idx * spacing + spacing / 2;
+        const strokeColor = cand.chosen ? '#38bdf8' : '#475569';
+        const strokeWidth = Math.max(1.5, cand.prob * 8);
+        const boxFill = cand.chosen ? '#0c4a6e' : '#1e293b';
+
+        // Edge curve
+        html += `<path d="M 142 160 C 200 160, 210 ${y}, 266 ${y}" fill="none" stroke="${strokeColor}" stroke-width="${strokeWidth}"/>`;
+        // Probability pill
+        html += `<text x="206" y="${y - 5}" fill="${cand.chosen ? '#7dd3fc' : '#94a3b8'}" font-size="11" font-family="monospace" text-anchor="middle">${(cand.prob * 100).toFixed(1)}%</text>`;
+        // Target candidate node
+        html += `<rect x="266" y="${y - 16}" width="140" height="32" rx="6" fill="${boxFill}" stroke="${strokeColor}" stroke-width="1.5"/>`;
+        html += `<text x="336" y="${y + 4}" fill="#f8fafc" font-size="12" font-weight="${cand.chosen ? 'bold' : 'normal'}" text-anchor="middle">${escapeHtml(cand.token)}</text>`;
+      });
+
+      svg.innerHTML = html;
+    }
+
+    function escapeHtml(s) {
+      return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    function startStream() {
+      if (activeSource) activeSource.close();
+      const params = new URLSearchParams({
+        seed: document.getElementById('seed').value,
+        temp: document.getElementById('temp').value,
+        topk: document.getElementById('topk').value
+      });
+
+      const outBox = document.getElementById('streamOut');
+      outBox.innerHTML = '<span class="cursor"></span>';
+
+      activeSource = new EventSource('/api/stream?' + params.toString());
+      activeSource.onmessage = (event) => {
+        const data = JSON.parse(event.data);
+        outBox.innerHTML = escapeHtml(data.text) + (data.done ? '' : '<span class="cursor"></span>');
+
+        if (data.candidates && data.candidates.length > 0) {
+          renderGraph(data.context, data.candidates);
+        }
+        document.getElementById('stepEntropy').innerText =
+          `Step Entropy H = ${data.entropy.toFixed(3)} bits` + (data.avg_entropy ? ` | Avg H = ${data.avg_entropy} bits` : '');
+        document.getElementById('entropyBar').style.width = Math.min(100, (data.entropy / 3.0) * 100) + '%';
+
+        if (data.done) {
+          activeSource.close();
+        }
+      };
+      activeSource.onerror = () => {
+        if (activeSource) activeSource.close();
+      };
     }
   </script>
 </body>
 </html>"""
 
+
 class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+    def log_message(self, format, *args):
+        pass
+
+    def _send_json(self, payload, status=200):
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
-        self.wfile.write(HTML_PAGE.encode("utf-8"))
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        if parsed.path == "/":
+            raw = HTML_PAGE.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        elif parsed.path == "/api/load":
+            qs = parse_qs(parsed.query)
+            name = qs.get("name", ["math_cs_default"])[0]
+            snap = store.load_model(name)
+            if not snap:
+                self._send_json({"error": f"Checkpoint '{name}' not found in SQLite."}, status=404)
+                return
+            engine.load_from_snapshot(snap)
+            self._send_json({
+                "name": name,
+                "stats": engine.stats(),
+                "saved_models": store.list_models()
+            })
+
+        elif parsed.path == "/api/stream":
+            qs = parse_qs(parsed.query)
+            seed = qs.get("seed", [""])[0]
+            engine.temperature = float(qs.get("temp", [0.9])[0])
+            engine.top_k = int(qs.get("topk", [8])[0])
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+
+            try:
+                for frame in engine.stream_generate(seed=seed, max_tokens=55):
+                    msg = f"data: {json.dumps(frame)}\n\n".encode("utf-8")
+                    self.wfile.write(msg)
+                    self.wfile.flush()
+                    time.sleep(0.09)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
     def do_POST(self):
-        if self.path == "/api/generate":
+        if self.path == "/api/train":
             length = int(self.headers.get("Content-Length", 0))
             body = self.rfile.read(length).decode("utf-8")
             params = parse_qs(body)
+
+            name = params.get("name", ["custom_model"])[0].strip() or "custom_model"
             corpus = params.get("corpus", [DATASETS["math_cs"]])[0]
-            order = int(params.get("order", [2])[0])
-            temp = float(params.get("temp", [1.0])[0])
-            topk = int(params.get("topk", [5])[0])
-            seed = params.get("seed", [""])[0]
+            eval_corpus = params.get("eval_corpus", [DEFAULT_EVAL])[0]
+            order = int(params.get("order", [3])[0])
+            merges = int(params.get("merges", [120])[0])
 
-            engine.order = max(1, min(order, 4))
-            engine.temperature = temp
-            engine.top_k = topk
-            engine.train(corpus)
-            text, entropy = engine.generate(seed=seed)
+            engine.max_order = max(1, min(order, 5))
+            engine.train(corpus, bpe_merges=merges)
+            store.save_model(name, engine)
+            eval_metrics = engine.evaluate_perplexity(eval_corpus)
 
-            payload = json.dumps({"text": text, "entropy": entropy, "stats": engine.stats()})
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(payload.encode("utf-8"))
+            self._send_json({
+                "name": name,
+                "stats": engine.stats(),
+                "eval": eval_metrics,
+                "saved_models": store.list_models(),
+            })
+
 
 if __name__ == "__main__":
-    server = HTTPServer(("0.0.0.0", 8080), Handler)
-    print("MarkovBot v2 running on http://0.0.0.0:8080")
+    server = ThreadingHTTPServer(("0.0.0.0", 8080), Handler)
+    print("MarkovBot v3.0 (BPE + SQLite + SSE Telemetry) running on http://0.0.0.0:8080")
     server.serve_forever()
