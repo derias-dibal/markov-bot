@@ -238,3 +238,50 @@ class InterpolatedMarkovEngine:
             "unique_states": len(self.transitions[self.max_order]),
             "branching_states": branching,
         }
+
+    def score_lines(self, text, z_threshold=1.5):
+        """
+        Score each non-empty line independently by perplexity and flag statistical
+        outliers exceeding mean + z_threshold * std_dev.
+        """
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if not lines:
+            return {"mean_pp": 0.0, "std_pp": 0.0, "threshold_pp": 0.0, "results": []}
+
+        scored = []
+        for idx, line in enumerate(lines, start=1):
+            metrics = self.evaluate_perplexity(line)
+            scored.append({
+                "line_num": idx,
+                "text": line,
+                "perplexity": metrics["perplexity"],
+                "cross_entropy": metrics["cross_entropy"],
+                "tokens": metrics["tokens"],
+            })
+
+        pps = [item["perplexity"] for item in scored if math.isfinite(item["perplexity"])]
+        mean_pp = sum(pps) / len(pps) if pps else 0.0
+        variance = sum((x - mean_pp) ** 2 for x in pps) / len(pps) if pps else 0.0
+        std_pp = math.sqrt(variance)
+        threshold_pp = mean_pp + z_threshold * std_pp
+
+        for item in scored:
+            pp = item["perplexity"]
+            z_score = ((pp - mean_pp) / std_pp) if std_pp > 1e-9 else 0.0
+            item["z_score"] = round(z_score, 2)
+            item["is_anomaly"] = bool(pp > threshold_pp and pp > mean_pp * 1.25)
+
+        return {
+            "mean_pp": round(mean_pp, 2),
+            "std_pp": round(std_pp, 2),
+            "threshold_pp": round(threshold_pp, 2),
+            "results": scored,
+        }
+
+    def generate(self, seed="", max_words=40):
+        final_text = ""
+        avg_entropy = 0.0
+        for frame in self.stream_generate(seed=seed, max_tokens=max_words):
+            final_text = frame.get("text", final_text)
+            avg_entropy = frame.get("avg_entropy", frame.get("entropy", avg_entropy))
+        return final_text, avg_entropy

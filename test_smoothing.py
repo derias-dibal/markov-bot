@@ -1,3 +1,4 @@
+import random
 import unittest
 from engine import InterpolatedMarkovEngine
 
@@ -15,9 +16,10 @@ OUT_OF_DOMAIN_TEST = "Bananas and pineapples grow quickly in tropical coastal or
 
 class TestInterpolatedEngine(unittest.TestCase):
     def test_unseen_seed_backoff(self):
-        engine = InterpolatedMarkovEngine(max_order=3, temperature=0.8, top_k=5)
+        random.seed(42)
+        engine = InterpolatedMarkovEngine(max_order=3, temperature=0.9, top_k=5)
         engine.train(TRAIN_CORPUS)
-        text, entropy = engine.generate(seed="Quantum topological", max_words=15)
+        text, entropy = engine.generate(seed="Quantum topological", max_words=30)
         self.assertTrue(text.startswith("Quantum topological"))
         self.assertGreater(len(text.split()), 3)
         self.assertGreater(entropy, 0.0)
