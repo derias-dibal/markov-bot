@@ -43,7 +43,6 @@ DEFAULT_EVAL = "Probability is the foundation of rigorous thought and Shannon en
 store = TransitionStore("markov_models.db")
 engine = InterpolatedMarkovEngine(max_order=3, temperature=0.9, top_k=8, bpe_merges=120)
 
-# Bootstrap default persisted checkpoint if not already in SQLite
 existing = store.load_model("math_cs_default")
 if existing:
     engine.load_from_snapshot(existing)
@@ -55,15 +54,19 @@ HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>MarkovBot v3.0 — BPE, SQLite & Live Telemetry</title>
+  <title>MarkovBot v3.1 — File Ingestion, BPE & Live Telemetry</title>
   <style>
-    body { font-family: system-ui, sans-serif; max-width: 960px; margin: 28px auto; padding: 0 20px; background: #0f172a; color: #f8fafc; }
+    body { font-family: system-ui, sans-serif; max-width: 980px; margin: 28px auto; padding: 0 20px; background: #0f172a; color: #f8fafc; }
     h1 { color: #38bdf8; margin-bottom: 4px; }
     p.sub { color: #94a3b8; margin-top: 0; }
     .layout { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 18px; margin-top: 16px; }
     @media (max-width: 820px) { .layout { grid-template-columns: 1fr; } }
     .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 16px; }
-    label.sec { display: block; color: #cbd5e1; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; margin: 10px 0 6px; }
+    .sec-row { display: flex; justify-content: space-between; align-items: center; margin: 12px 0 6px; }
+    label.sec { color: #cbd5e1; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; }
+    .file-btn { background: #0f172a; color: #38bdf8; border: 1px dashed #38bdf8; padding: 4px 10px; border-radius: 5px; font-size: 11px; font-weight: 600; cursor: pointer; }
+    .file-btn:hover { background: #0c4a6e; }
+    input[type="file"] { display: none; }
     textarea { width: 100%; height: 115px; background: #0f172a; color: #f8fafc; border: 1px solid #334155; border-radius: 6px; padding: 10px; font-size: 13px; box-sizing: border-box; }
     textarea.eval { height: 54px; }
     .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin: 10px 0; }
@@ -83,8 +86,8 @@ HTML_PAGE = """<!DOCTYPE html>
   </style>
 </head>
 <body>
-  <h1>MarkovBot v3.0</h1>
-  <p class="sub">BPE Subword Tokenization · Persistent SQLite Store · Streaming SSE & Live Transition Graph</p>
+  <h1>MarkovBot v3.1</h1>
+  <p class="sub">Local File Ingestion (.txt/.log) · BPE Subwords · Persistent SQLite · Live SSE Graph</p>
 
   <div class="layout">
     <div class="card">
@@ -128,10 +131,18 @@ HTML_PAGE = """<!DOCTYPE html>
         </div>
       </div>
 
-      <label class="sec">Training Corpus</label>
+      <div class="sec-row">
+        <label class="sec">Training Corpus</label>
+        <label class="file-btn" for="trainFile">+ Upload .txt / .log File</label>
+        <input type="file" id="trainFile" accept=".txt,.log,.md,.csv,.json" onchange="handleFileUpload(this, 'corpus', true)">
+      </div>
       <textarea id="corpus">""" + DATASETS["math_cs"].strip() + """</textarea>
 
-      <label class="sec">Held-Out Validation Text (Perplexity)</label>
+      <div class="sec-row">
+        <label class="sec">Held-Out Validation Text (Perplexity)</label>
+        <label class="file-btn" for="evalFile">+ Upload Validation File</label>
+        <input type="file" id="evalFile" accept=".txt,.log,.md,.csv,.json" onchange="handleFileUpload(this, 'evalCorpus', false)">
+      </div>
       <textarea id="evalCorpus" class="eval">""" + DEFAULT_EVAL + """</textarea>
 
       <div class="btn-row">
@@ -139,19 +150,21 @@ HTML_PAGE = """<!DOCTYPE html>
         <button class="secondary" onclick="loadCheckpoint()">Load SQLite Model</button>
       </div>
 
-      <label class="sec">Seed Prompt</label>
-      <input type="text" id="seed" placeholder="e.g., Probability, Quantum logic, Risk...">
+      <div class="sec-row">
+        <label class="sec">Seed Prompt</label>
+      </div>
+      <input type="text" id="seed" placeholder="e.g., Probability, GET /api/v1/, Risk...">
 
       <div class="btn-row">
         <button onclick="startStream()">2. Stream Generation (SSE)</button>
       </div>
 
-      <div class="stream-box" id="streamOut">Ready. Train or load a SQLite checkpoint, then click Stream Generation.</div>
+      <div class="stream-box" id="streamOut">Upload a .txt/.log file or use a preset, save to SQLite, then click Stream Generation.</div>
       <div class="meta" id="statsMeta"></div>
     </div>
 
     <div class="card">
-      <label class="sec" style="margin-top:0;">Live Transition Probability Graph</label>
+      <label class="sec" style="display:block; margin-bottom:10px;">Live Transition Probability Graph</label>
       <svg id="graphSvg" viewBox="0 0 420 320">
         <text x="210" y="160" fill="#64748b" font-size="13" text-anchor="middle">Start SSE stream to visualize P(next | context)</text>
       </svg>
@@ -173,19 +186,51 @@ HTML_PAGE = """<!DOCTYPE html>
       document.getElementById('modelName').value = val + "_bpe";
     }
 
+    function handleFileUpload(input, targetTextareaId, updateModelName) {
+      const file = input.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        const content = e.target.result;
+        document.getElementById(targetTextareaId).value = content;
+        if (updateModelName) {
+          const cleanName = file.name.replace(/\.[^/.]+$/, "").replace(/[^a-zA-Z0-9_-]/g, "_").toLowerCase();
+          document.getElementById('modelName').value = cleanName || "uploaded_corpus";
+        }
+        const sizeKB = (file.size / 1024).toFixed(1);
+        document.getElementById('statsMeta').innerText =
+          `Loaded file "${file.name}" (${sizeKB} KB) into ${targetTextareaId}. Click "1. Train & Save to SQLite" to compile.`;
+      };
+      reader.readAsText(file);
+    }
+
     async function trainAndSave() {
-      const payload = new URLSearchParams({
-        name: document.getElementById('modelName').value,
-        corpus: document.getElementById('corpus').value,
-        eval_corpus: document.getElementById('evalCorpus').value,
-        order: document.getElementById('order').value,
-        merges: document.getElementById('merges').value
-      });
-      const res = await fetch('/api/train', { method: 'POST', body: payload });
-      const data = await res.json();
-      document.getElementById('statsMeta').innerText =
-        `Saved [${data.name}] to SQLite | BPE Vocab = ${data.stats.bpe_vocab} | States |S| = ${data.stats.unique_states} | Perplexity PP = ${data.eval.perplexity}`;
-      renderSavedModels(data.saved_models);
+      const btn = event.target;
+      const origLabel = btn.innerText;
+      btn.innerText = "Training BPE & Indexing...";
+      btn.disabled = true;
+
+      try {
+        const payload = {
+          name: document.getElementById('modelName').value,
+          corpus: document.getElementById('corpus').value,
+          eval_corpus: document.getElementById('evalCorpus').value,
+          order: parseInt(document.getElementById('order').value, 10),
+          merges: parseInt(document.getElementById('merges').value, 10)
+        };
+        const res = await fetch('/api/train', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        document.getElementById('statsMeta').innerText =
+          `Saved [${data.name}] (${data.train_ms} ms) | BPE Vocab = ${data.stats.bpe_vocab} | States |S| = ${data.stats.unique_states} | Perplexity PP = ${data.eval.perplexity}`;
+        renderSavedModels(data.saved_models);
+      } finally {
+        btn.innerText = origLabel;
+        btn.disabled = false;
+      }
     }
 
     async function loadCheckpoint() {
@@ -214,7 +259,6 @@ HTML_PAGE = """<!DOCTYPE html>
       const ctxLabel = contextTokens.join(' ');
       let html = '';
 
-      // Source context node on left
       html += `<rect x="14" y="132" width="128" height="56" rx="8" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>`;
       html += `<text x="78" y="156" fill="#94a3b8" font-size="10" text-anchor="middle">CONTEXT STATE</text>`;
       html += `<text x="78" y="174" fill="#f8fafc" font-size="12" font-weight="bold" text-anchor="middle">${escapeHtml(ctxLabel.slice(-16))}</text>`;
@@ -226,11 +270,8 @@ HTML_PAGE = """<!DOCTYPE html>
         const strokeWidth = Math.max(1.5, cand.prob * 8);
         const boxFill = cand.chosen ? '#0c4a6e' : '#1e293b';
 
-        // Edge curve
         html += `<path d="M 142 160 C 200 160, 210 ${y}, 266 ${y}" fill="none" stroke="${strokeColor}" stroke-width="${strokeWidth}"/>`;
-        // Probability pill
         html += `<text x="206" y="${y - 5}" fill="${cand.chosen ? '#7dd3fc' : '#94a3b8'}" font-size="11" font-family="monospace" text-anchor="middle">${(cand.prob * 100).toFixed(1)}%</text>`;
-        // Target candidate node
         html += `<rect x="266" y="${y - 16}" width="140" height="32" rx="6" fill="${boxFill}" stroke="${strokeColor}" stroke-width="1.5"/>`;
         html += `<text x="336" y="${y + 4}" fill="#f8fafc" font-size="12" font-weight="${cand.chosen ? 'bold' : 'normal'}" text-anchor="middle">${escapeHtml(cand.token)}</text>`;
       });
@@ -339,21 +380,33 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/train":
             length = int(self.headers.get("Content-Length", 0))
             body = self.rfile.read(length).decode("utf-8")
-            params = parse_qs(body)
+            content_type = self.headers.get("Content-Type", "")
 
-            name = params.get("name", ["custom_model"])[0].strip() or "custom_model"
-            corpus = params.get("corpus", [DATASETS["math_cs"]])[0]
-            eval_corpus = params.get("eval_corpus", [DEFAULT_EVAL])[0]
-            order = int(params.get("order", [3])[0])
-            merges = int(params.get("merges", [120])[0])
+            if "application/json" in content_type:
+                data = json.loads(body)
+                name = str(data.get("name", "custom_model")).strip() or "custom_model"
+                corpus = str(data.get("corpus", DATASETS["math_cs"]))
+                eval_corpus = str(data.get("eval_corpus", DEFAULT_EVAL))
+                order = int(data.get("order", 3))
+                merges = int(data.get("merges", 120))
+            else:
+                params = parse_qs(body)
+                name = params.get("name", ["custom_model"])[0].strip() or "custom_model"
+                corpus = params.get("corpus", [DATASETS["math_cs"]])[0]
+                eval_corpus = params.get("eval_corpus", [DEFAULT_EVAL])[0]
+                order = int(params.get("order", [3])[0])
+                merges = int(params.get("merges", [120])[0])
 
+            t0 = time.perf_counter()
             engine.max_order = max(1, min(order, 5))
             engine.train(corpus, bpe_merges=merges)
             store.save_model(name, engine)
             eval_metrics = engine.evaluate_perplexity(eval_corpus)
+            train_ms = round((time.perf_counter() - t0) * 1000, 1)
 
             self._send_json({
                 "name": name,
+                "train_ms": train_ms,
                 "stats": engine.stats(),
                 "eval": eval_metrics,
                 "saved_models": store.list_models(),
@@ -362,5 +415,5 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     server = ThreadingHTTPServer(("0.0.0.0", 8080), Handler)
-    print("MarkovBot v3.0 (BPE + SQLite + SSE Telemetry) running on http://0.0.0.0:8080")
+    print("MarkovBot v3.1 (File Ingestion + BPE + SQLite + SSE Telemetry) running on http://0.0.0.0:8080")
     server.serve_forever()
